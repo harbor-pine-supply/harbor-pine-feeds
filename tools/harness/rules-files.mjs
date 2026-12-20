@@ -18,6 +18,24 @@ const EXTRACTORS = new Set(["tar", "bsdtar", "unzip", "expand-archive", "7z", "7
 const DECOMPRESSORS = new Set(["gunzip", "unxz", "bunzip2", "unzstd"]);
 const MESSAGE_OPTS = new Set(["-m", "--message", "--title", "--body", "-t", "-b", "--notes"]);
 const TEMP_PREFIXES = ["$tmpdir", "${tmpdir}", "$tmp", "$temp", "$env:temp", "$env:tmp", "%temp%", "%tmp%"];
+
+/** A path in the temp folder: null when it isn't one (the temp name must be a whole path part), "inside" when it
+ *  stays there, "out" when it may leave it: a ".." that climbs above it, another variable after it (it may be empty,
+ *  so a ".." after it can climb out), or a part Windows shortens (only dots, or ending in a dot or a space, so
+ *  "...\.." climbs out). Where the temp folder is isn't known from the command line, so such a path can't be checked. */
+function tempPath(t) {
+  const l = lower(t);
+  const p = TEMP_PREFIXES.find((x) => l.startsWith(x) && (l.length === x.length || l[x.length] === "/" || l[x.length] === "\\"));
+  if (p === undefined) return null;
+  let depth = 0;
+  for (const part of t.slice(p.length).split(/[\\/]+/)) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") { depth -= 1; if (depth < 0) return "out"; continue; }
+    if (/[$%`]/.test(part) || /[. ]$/.test(part)) return "out";
+    depth += 1;
+  }
+  return "inside";
+}
 const SPLIT = /[ \t\r\n\f\v"'`=;|&<>(),{}:]+/;
 const WILDCARD = /[*?[]/;
 const EXCLUDE = ["!", ":!", ":^", ":(exclude)"];
@@ -982,7 +1000,7 @@ export function mayReach(target, pattern, coincidence = true) {
 
 export function checkProtected(target, kind, cwd, root, patterns) {
   const t = strip(target);
-  if (!t || ["/dev/null", "nul", "$null", "/dev/stdout", "/dev/stderr"].includes(lower(t)) || TEMP_PREFIXES.some((p) => lower(t).startsWith(p))) return;
+  if (!t || ["/dev/null", "nul", "$null", "/dev/stdout", "/dev/stderr"].includes(lower(t))) return;
   if (t.includes("{")) { // brace expansion: check every name it could make (tools/{harness,x}/*, CLAUDE.{md,txt})
     const alternatives = expandBraces(t);
     if (!(alternatives.length === 1 && alternatives[0] === t)) {
@@ -990,6 +1008,10 @@ export function checkProtected(target, kind, cwd, root, patterns) {
       return;
     }
   }
+  // The temp folder after brace expansion, so $TMPDIR/{a,../../AGENTS.md} is read as its two names.
+  const temp = tempPath(t);
+  if (temp === "inside") return;
+  if (temp === "out") throw new Block("protected", `${t} may leave the temp folder (a .. that climbs out, another variable, or a part of dots), so it can't tell where it writes. Use a literal path.`);
   if (cwd === null && !(norm(t).startsWith("/") || /^[A-Za-z]:\//.test(norm(t)))) {
     throw new Block("protected", "the folder this command runs in couldn't be worked out (after a cd), so it can't check what it writes. Use full paths.");
   }

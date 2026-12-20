@@ -105,10 +105,21 @@ function builtinCompanions(root, cfg) {
 
 const BUILTIN_STEPS = { "secrets-in-git": builtinSecrets, encoding: builtinEncoding, "pinned-actions": builtinActions, companions: builtinCompanions };
 
+// ASCII whitespace only (space, tab, CR, LF, FF, VT), so both runtimes agree on what's blank.
+const asciiBlank = (s) => /^[ \t\r\n\f\v]*$/.test(s);
+const sameCommand = (a, b) => a.replace(/[ \t\r\n\f\v]+/g, " ").replace(/^ | $/g, "") === b.replace(/[ \t\r\n\f\v]+/g, " ").replace(/^ | $/g, "");
+
 export function runCheck(root, cfg) {
   const steps = cfg.check.builtins.map((name) => ["builtin", name, null, null]);
   for (const s of cfg.check.steps) steps.push(["command", s.name, s.run, s.expect ?? null]);
-  if (cfg.commands.lint.trim()) steps.push(["command", "lint", cfg.commands.lint, null]);
+  // commands.check, the project's test command, after the steps (a build step comes first): named "tests", or
+  // "commands.check" when a step already has that name; skipped when a step or lint runs the same command (ASCII
+  // spaces folded), so the tests don't run twice.
+  const testCmd = cfg.commands.check, lint = cfg.commands.lint;
+  if (!asciiBlank(testCmd) && ![...cfg.check.steps.map((s) => s.run), lint].some((r) => sameCommand(r, testCmd))) {
+    steps.push(["command", cfg.check.steps.some((s) => s.name === "tests") ? "commands.check" : "tests", testCmd, null]);
+  }
+  if (!asciiBlank(lint)) steps.push(["command", "lint", lint, null]);
   if (!steps.length) return [false, "FAIL: nothing to check (no built-ins, steps or lint in harness.toml)"];
   // Tracked files only for the built-ins that read them: `companions` reads git itself, and with no rules not at all.
   const files = steps.some(([kind, name]) => kind === "builtin" && name !== "companions") ? trackedFiles(root) : [];

@@ -15,15 +15,15 @@ owners = []                        # who reviews harness changes, for .github/CO
 #   quick = "python3 -m pytest -q -x"     (after each edit; one line back)
 #   check = "python3 -m pytest -q"        (the full check)
 #   lint  = "npx eslint ."                (optional)
-quick = ""
-check = ""
+quick = "node --test"
+check = "node --test"
 lint = ""
 
 # The full check (tools/harness/check) runs its built-ins, then each step here, then lint. CI runs the same command.
-# [[check.steps]]
-# name = "tests"
-# run = "python3 -m pytest -q"
-# expect = '[1-9][0-9]* passed'          # so "0 tests ran" fails
+[[check.steps]]
+name = "tests"
+run = "node --test"
+expect = '# pass [1-9][0-9]*'            # so "0 tests ran" fails
 
 
 [code_guards]

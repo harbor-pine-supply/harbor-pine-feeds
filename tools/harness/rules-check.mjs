@@ -1,7 +1,9 @@
 // The steps behind check (SPEC section 10). Mirrors python/harness/rules_check.py.
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Block, asciiOnly, lower, matches, norm } from "./common.mjs";
 import { firstFailure, runCommand, writeLog } from "./rules-after-edit.mjs";
 import { brokenRules, describe } from "./rules-before-stop.mjs";
@@ -103,7 +105,58 @@ function builtinCompanions(root, cfg) {
   return [!broken.length, broken.length ? `companions: ${describe(broken)}` : ""];
 }
 
-const BUILTIN_STEPS = { "secrets-in-git": builtinSecrets, encoding: builtinEncoding, "pinned-actions": builtinActions, companions: builtinCompanions };
+// The guards themselves (the Harbor & Pine walkthrough, W35): the hook scripts beside this file, run the way Claude
+// Code runs them, on calls they must block and calls they must let through. A guard that lets a secret read through,
+// or one that crashes and so blocks everything, fails the check. They run against a throwaway folder that holds only
+// a copy of harness.toml, so the blocks they log land there, not in this project's ledger. Each probe comes from the
+// project's own patterns, so a custom list is tested too; a list with entries that gives no probe fails the step.
+const GUARD_OUTPUT_LIMIT = 1024 * 1024; // bytes per stream; more is a failed call, the same in both runtimes
+// A path the pattern matches: each * or ** becomes "probe", each ? an "x"; a pattern with [ ] or { } gives none.
+function probeFor(pattern) {
+  if (/[[\]{}]/.test(pattern)) return null;
+  const p = norm(pattern).replace(/^\/+|\/+$/g, "").replace(/\*\*?/g, "probe").replace(/\?/g, "x");
+  return p && !p.split("/").includes("..") && matches(pattern, p) ? p : null;
+}
+export function guardProbes(cfg) {
+  const git = cfg.git.blocked.find((b) => !/^push\b/.test(b)) ?? cfg.git.blocked[0] ?? null;
+  return {
+    // secrets.allow compares names case-insensitively, as the file guard does (Codex review round 3)
+    secret: cfg.secrets.paths.map(probeFor).find((p) => p && !cfg.secrets.allow.some((a) => lower(a) === lower(basename(p)))) ?? null,
+    protect: cfg.protected.paths.map(probeFor).find((p) => p) ?? null,
+    git, gitRules: git && /^push\b/.test(git) ? ["git-blocked", "push-target"] : ["git-blocked"], // a push is also the push-target rule's
+  };
+}
+function builtinGuards(root, cfg) {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const tmp = mkdtempSync(join(tmpdir(), "harness-guards-"));
+  try {
+    copyFileSync(process.env.HARNESS_CONFIG || join(root, "harness.toml"), join(tmp, "harness.toml"));
+    const env = { ...process.env, CLAUDE_PROJECT_DIR: tmp };
+    delete env.HARNESS_CONFIG;
+    const call = (script, tool, input) => {
+      const r = spawnSync(process.execPath, [join(here, script)], { cwd: tmp, env, input: JSON.stringify({ tool_name: tool, tool_input: input, cwd: tmp }), encoding: "utf8", timeout: 60000, maxBuffer: GUARD_OUTPUT_LIMIT, windowsHide: true });
+      return [r.error ? null : r.status, r.stderr ?? ""];
+    };
+    const bad = [];
+    const allow = (what, script, tool, input) => { const [code] = call(script, tool, input); if (code !== 0) bad.push(`${what} was blocked (exit ${code}), so the guard blocks everything`); };
+    const block = (what, script, tool, input, rules) => {
+      const [code, err] = call(script, tool, input);
+      if (code !== 2 || !rules.some((r) => err.includes(`(${r})`))) bad.push(`${what} wasn't blocked as ${rules.join(" or ")} (exit ${code})`);
+    };
+    const p = guardProbes(cfg);
+    allow("reading README.md", "guard-files.mjs", "Read", { file_path: join(tmp, "README.md") });
+    if (p.secret) block(`reading ${p.secret}`, "guard-files.mjs", "Read", { file_path: join(tmp, p.secret) }, ["secret-file"]);
+    else if (cfg.secrets.paths.length) bad.push("no secrets.paths pattern gives a test path (each has [ ] or { }, or is allowed), so the secret-file rule isn't tested");
+    if (p.protect) block(`writing ${p.protect}`, "guard-files.mjs", "Write", { file_path: join(tmp, p.protect), content: "x\n" }, ["protected"]);
+    else if (cfg.protected.paths.length) bad.push("no protected.paths pattern gives a test path (each has [ ] or { }), so the protected rule isn't tested");
+    allow("git status", "guard-commands.mjs", "Bash", { command: "git status" });
+    if (p.git) block(`git ${p.git}`, "guard-commands.mjs", "Bash", { command: `git ${p.git}` }, p.gitRules);
+    return [!bad.length, bad.length ? `guards: ${bad.join("; ")}` : ""];
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+}
+
+const BUILTIN_STEPS = { "secrets-in-git": builtinSecrets, encoding: builtinEncoding, "pinned-actions": builtinActions, companions: builtinCompanions, guards: builtinGuards };
+const NO_FILES = new Set(["companions", "guards"]); // built-ins that never read the tracked files
 
 // ASCII whitespace only (space, tab, CR, LF, FF, VT), so both runtimes agree on what's blank.
 const asciiBlank = (s) => /^[ \t\r\n\f\v]*$/.test(s);
@@ -122,12 +175,12 @@ export function runCheck(root, cfg) {
   if (!asciiBlank(lint)) steps.push(["command", "lint", lint, null]);
   if (!steps.length) return [false, "FAIL: nothing to check (no built-ins, steps or lint in harness.toml)"];
   // Tracked files only for the built-ins that read them: `companions` reads git itself, and with no rules not at all.
-  const files = steps.some(([kind, name]) => kind === "builtin" && name !== "companions") ? trackedFiles(root) : [];
+  const files = steps.some(([kind, name]) => kind === "builtin" && !NO_FILES.has(name)) ? trackedFiles(root) : [];
   const log = [], passed = [], failed = [];
   for (const [kind, name, run, expect] of steps) {
     let ok, detail;
     if (kind === "builtin") {
-      if (files === null && name !== "companions") [ok, detail] = [false, "not a git repository, so tracked files can't be read"];
+      if (files === null && !NO_FILES.has(name)) [ok, detail] = [false, "not a git repository, so tracked files can't be read"];
       else {
         try { [ok, detail] = BUILTIN_STEPS[name](root, cfg, files); }
         catch (e) { [ok, detail] = [false, `couldn't read a tracked file (${e?.code ?? "error"}: ${e?.path ?? ""})`]; } // unread is not checked

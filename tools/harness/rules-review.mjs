@@ -112,7 +112,7 @@ export function cmdPrompt(root, cfg) {
 export function cmdRun(root, cfg) {
   const command = cfg.review.command;
   if (!strip(command)) return [false, "FAIL: no reviewer is set. Set [review] command in harness.toml (for example codex exec --sandbox read-only)."];
-  const [, head, diff, files] = change(root, cfg.project.default_branch); // one snapshot: the request and the hash match
+  const [base, head, diff, files] = change(root, cfg.project.default_branch); // one snapshot: the request and the hash match
   const digest = sha(diff);
   const request = writeRequest(root, files, diff);
   let [code, output, problem] = runCommand(command, root, cfg.review.timeout_seconds, request);
@@ -130,11 +130,36 @@ export function cmdRun(root, cfg) {
   const path = reviewFile(root, digest);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, Buffer.from(output, "utf8"));
-  if (!append(root, "review", "review", { diff: digest, verdict, sha256: sha(readFileSync(path)) })) {
+  if (!append(root, "review", "review", { diff: digest, verdict, sha256: sha(readFileSync(path)), head })) {
     rmSync(path, { force: true });
     return [false, "FAIL: the ledger couldn't be written, so the review wasn't saved"];
   }
+  if (verdict === "SHIP WITH FIXES" && !laterRound(root, base, digest, head, head, null)) return [false, `FAIL: review ${verdict} for change ${digest.slice(0, 16)}: ${FIRST_ROUND}`];
   return [verdict !== "NOT READY", `${verdict !== "NOT READY" ? "OK" : "FAIL"}: review ${verdict} for change ${digest.slice(0, 16)}`];
+}
+
+// SHIP WITH FIXES counts only from the second round on (the Harbor & Pine walkthrough, W33). The commit the review
+// was made at (`reviewed`, from its ledger entry) must be HEAD or one HEAD builds on, so a review saved on another
+// branch for the same diff never counts here. And before it, an earlier review of this branch, NOT READY or SHIP WITH
+// FIXES, must be recorded at a commit `reviewed` builds on that the default branch doesn't have (so a review from
+// another branch, merged since, isn't this branch's round). The first round's fixes are made and reviewed again
+// before the gate passes; a second round's SHIP WITH FIXES (what's left is small) passes.
+const FIRST_ROUND = "a first round's fixes come first: fix what it found, commit, and review again (SHIP WITH FIXES passes from the second round on)";
+const COMMIT = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+const isCommit = (h) => typeof h === "string" && COMMIT.test(h);
+// `own` is the review's own ledger entry: only entries before it count, so a review run later (on an older commit,
+// say) can't turn an earlier first round into a second one (Codex review round 3). null means the ledger's last entry,
+// the one `run` has just written.
+function laterRound(root, base, digest, reviewed, head, own) {
+  const ancestor = (a, b) => gitBytes(root, "merge-base", "--is-ancestor", a, b) !== null;
+  const onBranch = (h) => base === EMPTY_TREE || !ancestor(h, base);
+  if (!isCommit(reviewed) || !(reviewed === head || ancestor(reviewed, head)) || !onBranch(reviewed)) return false;
+  let all;
+  try { all = ledgerEntries(root); } catch (e) { if (e instanceof LedgerError) return false; throw e; }
+  const at = own === null ? all.length - 1 : all.findIndex((e) => e.seq === own.seq);
+  if (at < 0) return false;
+  return all.slice(0, at).some((e) => e.kind === "review" && e.detail && e.detail.diff !== digest && ["NOT READY", "SHIP WITH FIXES"].includes(e.detail.verdict)
+    && isCommit(e.detail.head) && e.detail.head !== reviewed && ancestor(e.detail.head, reviewed) && onBranch(e.detail.head));
 }
 
 export function cmdCheck(root, cfg) {
@@ -142,7 +167,7 @@ export function cmdCheck(root, cfg) {
   const dirty = gitBytes(root, "status", "--porcelain=v1", "-uno", "--ignore-submodules=none");
   if (dirty === null) return [false, "FAIL: git status failed, so the change can't be checked"];
   if (strip(utf8(dirty))) return [false, "FAIL: commit first: the review covers commits, and there are uncommitted changes"];
-  const [, , diff, files] = change(root, cfg.project.default_branch);
+  const [base, head, diff, files] = change(root, cfg.project.default_branch);
   // A protected file is never "docs only", even when it's Markdown: CLAUDE.md, AGENTS.md and the skills are the
   // agent's rules, so a change to them is reviewed (stage 1h, from the install PR's review).
   if (files.length && files.every((f) => cfg.review.exempt.some((p) => matches(p, f)) && !cfg.protected.paths.some((p) => matches(p, f)))) return [true, "PASS: docs only, no review needed"];
@@ -159,5 +184,6 @@ export function cmdCheck(root, cfg) {
   const last = recorded[recorded.length - 1];
   if (!last || last.detail.sha256 !== sha(saved) || last.detail.verdict !== verdict) return [false, `FAIL: the saved review for ${digest.slice(0, 16)} doesn't match the ledger's record of it`];
   if (verdict === "NOT READY") return [false, `FAIL: review NOT READY for ${digest.slice(0, 16)}: fix the findings, commit, and review again`];
+  if (verdict === "SHIP WITH FIXES" && !laterRound(root, base, digest, last.detail.head, head, last)) return [false, `FAIL: review SHIP WITH FIXES for ${digest.slice(0, 16)}: ${FIRST_ROUND}`];
   return [true, `PASS: review ${verdict} for change ${digest.slice(0, 16)}`];
 }

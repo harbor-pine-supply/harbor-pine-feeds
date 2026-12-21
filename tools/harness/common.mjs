@@ -40,12 +40,12 @@ const DEFAULTS = {
   commands: { quick: "", check: "", lint: "" },
   after_edit: { paths: ["src/**", "lib/**", "app/**", "tests/**", "test/**"], timeout_seconds: 300 },
   handoff: { dir: "docs/handoffs", max_chars: 8000 },
-  check: { builtins: ["secrets-in-git", "encoding", "pinned-actions", "companions"] },
+  check: { builtins: ["secrets-in-git", "encoding", "pinned-actions", "companions", "guards"] },
   review: { command: "", timeout_seconds: 1800, exempt: ["docs/**", "*.md"], required: true },
   plans: { dir: "docs/plans", required_sections: ["Goal", "In scope", "Out of scope", "Done when", "How to verify", "Threat model"], criteria_section: "Done when" },
   code_guards: { python_paths: ["**/*.py"], js_paths: ["**/*.js", "**/*.mjs", "**/*.cjs", "**/*.jsx", "**/*.ts", "**/*.mts", "**/*.cts", "**/*.tsx"], required_env: [] },
 };
-const BUILTINS = new Set(["secrets-in-git", "encoding", "pinned-actions", "companions"]);
+const BUILTINS = new Set(["secrets-in-git", "encoding", "pinned-actions", "companions", "guards"]);
 // A CODEOWNERS owner: @user or @org/team. A user or org name is 1 to 39 letters, digits and single hyphens, never
 // starting or ending with one (GitHub's rules); a team slug is letters, digits, ".", "_" and "-".
 const OWNER = /^@(?=[A-Za-z0-9-]{1,39}(?:\/|(?![\s\S])))[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\/[A-Za-z0-9][A-Za-z0-9._-]{0,99})?(?![\s\S])/;

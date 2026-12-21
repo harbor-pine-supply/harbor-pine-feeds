@@ -16,7 +16,7 @@ owners = []                        # who reviews harness changes, for .github/CO
 #   check = "python3 -m pytest -q"        (the full check)
 #   lint  = "npx eslint ."                (optional)
 quick = ""
-check = ""
+check = "node --test test/harness.test.mjs"
 lint = ""
 
 # The full check (tools/harness/check) runs its built-ins, then each step here, then check above as "tests", then lint.
